@@ -1,11 +1,14 @@
 services:
   precheck:
     build: .
-    image: etcd-replace-precheck:1.0.0
+    image: etcd-replace-precheck:1.1.0
     container_name: etcd-replace-precheck
     ports:
       - "8000:8000"
     restart: unless-stopped
+    environment:
+      # 续作凭据的签名密钥；固定值使容器重启后凭据继续可用，生产请替换。
+      PRECHECK_CONTINUATION_SECRET: ${PRECHECK_CONTINUATION_SECRET:-etcd-replace-precheck-demo-secret}
     healthcheck:
       test:
         - CMD

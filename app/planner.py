@@ -49,12 +49,16 @@ class Goal:
     new_member_id：新机已加入集群时的成员 ID（可选）。旧成员仍在、而占用
     新 peer URL 的是一个投票成员时，无法断定它是“新机”还是“地址被占”，
     默认按冲突处理；提交方可传 new_member_id 显式指认新机。
+
+    removal_authorized：续作凭据确认“本目标的移除操作此前已被预检放行”。
+    只有这种旧成员消失，才算“已完成移除”；否则仅凭快照无法区分续作与填错 ID。
     """
 
     old_member_id: str
     new_name: str
     new_peer_url: str
     new_member_id: Optional[str] = None
+    removal_authorized: bool = False
 
 
 @dataclass(frozen=True)

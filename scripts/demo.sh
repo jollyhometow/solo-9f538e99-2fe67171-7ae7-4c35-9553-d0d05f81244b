@@ -81,3 +81,44 @@ cat >"$tmp/step4.json" <<'JSON'
 }
 JSON
 post "$tmp/step4.json" | show
+
+echo
+echo '=== 5) 复用旧地址：预检先放行移除 a111，并回包续作凭据 ==='
+cat >"$tmp/step5.json" <<'JSON'
+{
+  "members": [
+    {"id": "a111", "peer_url": "https://etcd-1:2380", "online": true, "is_learner": false},
+    {"id": "b222", "peer_url": "https://etcd-2:2380", "online": true, "is_learner": false},
+    {"id": "c333", "peer_url": "https://etcd-3:2380", "online": true, "is_learner": false}
+  ],
+  "replacements": [
+    {"old_member_id": "a111", "new_name": "etcd-1-new", "new_peer_url": "https://etcd-1:2380"}
+  ]
+}
+JSON
+post "$tmp/step5.json" | show
+token=$(jq -r '.continuation_tokens[0].token' /tmp/precheck-response.json)
+echo "续作凭据：${token:0:24}…（完整 token 已在回包中，重排时原样提交）"
+
+echo
+echo '=== 6) 已执行 member remove a111：旧 ID 与新 URL 都查不到，凭 token 续作 ==='
+# 无凭据时这一步会 422；带凭据给出 add learner → promote。
+payload=$(jq -n --arg tok "$token" '{
+  members: [
+    {"id": "b222", "peer_url": "https://etcd-2:2380", "online": true, "is_learner": false},
+    {"id": "c333", "peer_url": "https://etcd-3:2380", "online": true, "is_learner": false}
+  ],
+  replacements: [
+    {"old_member_id": "a111", "new_name": "etcd-1-new",
+     "new_peer_url": "https://etcd-1:2380", "continuation_token": $tok}
+  ]
+}')
+printf '%s' "$payload" >"$tmp/step6.json"
+post "$tmp/step6.json" | show
+
+echo
+echo '=== 7) 不带凭据的同样请求：仍报 422（无法区分续作与填错旧 ID）==='
+jq 'del(.replacements[].continuation_token)' "$tmp/step6.json" >"$tmp/step6-noctx.json"
+curl -sS -X POST "$API" -H 'Content-Type: application/json' \
+  -d @"$tmp/step6-noctx.json" | jq '{detail}'
+

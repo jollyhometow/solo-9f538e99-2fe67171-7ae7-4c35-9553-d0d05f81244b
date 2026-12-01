@@ -231,6 +231,24 @@ def test_replan_after_remove_done():
     assert actions(plan) == [Action.ADD_LEARNER, Action.PROMOTE]
 
 
+def test_reuse_url_replan_after_remove_with_authorization():
+    """复用旧地址：旧机移除后旧 ID 与新 URL 都不在清单里。
+
+    凭据确认该目标移除已放行（removal_authorized=True）后，余下步骤是
+    直接以 learner 加入复用地址、再晋升。无凭据的请求在 API 层被 422 拒绝，
+    见 tests/test_api.py 的续作用例。
+    """
+    members = [m("b222"), m("c333")]  # 旧机 a111 已移除，新机仍用 https://a111:2380
+    authorized = Goal(
+        "a111", "etcd-1-new", "https://a111:2380", removal_authorized=True
+    )
+    plan = find_plan(members, [authorized])
+    assert plan is not None
+    assert actions(plan) == [Action.ADD_LEARNER, Action.PROMOTE]
+    # 复用地址：新机 learner 直接加入该 URL，不再有前置换出步骤。
+    assert plan[0].goal.new_peer_url == "https://a111:2380"
+
+
 def test_goal_already_done_gives_empty_plan():
     members = [
         m("b222"), m("c333"),

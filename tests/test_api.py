@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from fastapi.testclient import TestClient
 
 from app.main import EXAMPLES, app
@@ -48,6 +50,22 @@ def test_openapi_examples_present():
         "application/json"
     ]["examples"]
     assert set(examples) == set(EXAMPLES)
+
+
+def test_every_docs_example_runs():
+    """每个 /docs 内置示例都必须能直接 Try it out（不应 422）。"""
+    for name, example in EXAMPLES.items():
+        resp = client.post("/v1/precheck", json=example["value"])
+        assert resp.status_code == 200, f"{name}: {resp.text}"
+        body = resp.json()
+        assert body["status"] in ("ready", "waiting", "blocked")
+        assert body["continuation_tokens"], name
+
+    resume = client.post(
+        "/v1/precheck", json=EXAMPLES["resume-after-removal"]["value"]
+    ).json()
+    assert resume["removed_members"][0]["old_member_id"] == "a111"
+    assert resume["steps"][0]["action"] == "member_add_learner"
 
 
 # ---------------------------------------------------------------------------
@@ -405,3 +423,393 @@ def test_422_new_member_id_url_mismatch():
             ],
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# 续作凭据：复用旧地址，旧机已移除、新机未加入
+# ---------------------------------------------------------------------------
+
+
+REUSE = {
+    "old_member_id": "a111",
+    "new_name": "etcd-1-new",
+    "new_peer_url": "https://etcd-1:2380",  # 复用旧机地址
+}
+REMAINING = BASE_MEMBERS[1:]  # a111 已移除，只剩 b222 / c333
+
+
+def _continuation_token(body, old_member_id="a111"):
+    for t in body["continuation_tokens"]:
+        if t["old_member_id"] == old_member_id:
+            return t["token"]
+    raise AssertionError(f"no token for {old_member_id}")
+
+
+def test_continuation_token_issued_with_each_goal():
+    body = post({"members": BASE_MEMBERS, "replacements": [REUSE]})
+    assert body["status"] == "ready"
+    assert body["executable_commands"] == ["etcdctl member remove a111"]
+    tokens = body["continuation_tokens"]
+    assert len(tokens) == 1
+    assert tokens[0]["old_member_id"] == "a111"
+    assert tokens[0]["new_peer_url"] == "https://etcd-1:2380"
+    assert tokens[0]["token"]
+    assert body["removed_members"] == []
+
+
+def test_reuse_url_resume_with_token_after_removal():
+    """按预检先移除旧机；新机未加入时用凭据 + 最新成员清单续作（不再 422）。"""
+    first = post({"members": BASE_MEMBERS, "replacements": [REUSE]})
+    token = _continuation_token(first)
+
+    body = post(
+        {
+            "members": REMAINING,
+            "replacements": [dict(REUSE, continuation_token=token)],
+        }
+    )
+    assert body["status"] == "ready"
+    assert [s["action"] for s in body["steps"]] == [
+        "member_add_learner",
+        "member_promote",
+    ]
+    assert body["executable_commands"] == [
+        "etcdctl member add etcd-1-new --peer-urls=https://etcd-1:2380 --learner"
+    ]
+    # 只有先前已放行移除、且现在不在清单里的旧成员才记为完成移除。
+    assert body["removed_members"] == [
+        {
+            "old_member_id": "a111",
+            "new_name": "etcd-1-new",
+            "new_peer_url": "https://etcd-1:2380",
+        }
+    ]
+    assert any("完成移除" in w for w in body["warnings"])
+
+
+def test_reuse_url_resume_token_survives_service_restart():
+    """凭据自包含签名：重新加载模块（模拟服务重启）后仍能验证。"""
+    import importlib
+
+    token = _continuation_token(post({"members": BASE_MEMBERS, "replacements": [REUSE]}))
+    fresh_module = importlib.reload(sys.modules["app.main"])
+    fresh_client = TestClient(fresh_module.app)
+    resp = fresh_client.post(
+        "/v1/precheck",
+        json={
+            "members": REMAINING,
+            "replacements": [dict(REUSE, continuation_token=token)],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "ready"
+    assert body["removed_members"][0]["old_member_id"] == "a111"
+
+
+def test_422_without_token_when_neither_old_id_nor_url_resolves():
+    """无凭据时，旧 ID 与新 peer URL 都查不到仍报 422。"""
+    detail = _expect_422({"members": REMAINING, "replacements": [REUSE]})
+    assert any("continuation_token" in str(d) for d in detail["detail"])
+
+
+def test_422_token_only_valid_for_original_target():
+    token = _continuation_token(post({"members": BASE_MEMBERS, "replacements": [REUSE]}))
+    # 换一组目标：旧 ID、新机名或 URL 任一不同都不认。
+    for changed in (
+        {"old_member_id": "b222", "new_name": "etcd-1-new", "new_peer_url": "https://etcd-1:2380"},
+        {"old_member_id": "a111", "new_name": "etcd-9-new", "new_peer_url": "https://etcd-1:2380"},
+        {"old_member_id": "a111", "new_name": "etcd-1-new", "new_peer_url": "https://etcd-9:2380"},
+    ):
+        detail = _expect_422(
+            {
+                "members": REMAINING,
+                "replacements": [dict(changed, continuation_token=token)],
+            }
+        )
+        assert any("只适用于原换机目标" in str(d) for d in detail["detail"])
+
+
+def test_422_garbage_token():
+    detail = _expect_422(
+        {
+            "members": REMAINING,
+            "replacements": [dict(REUSE, continuation_token="v1.xxx.yyy")],
+        }
+    )
+    assert any("续作凭据无效" in str(d) for d in detail["detail"])
+
+
+def test_two_replacement_groups_keep_verified_progress_separately():
+    """两组换机分次执行：逐组保留已核实的移除进度。"""
+    g2 = {
+        "old_member_id": "b222",
+        "new_name": "etcd-2-new",
+        "new_peer_url": "https://etcd-2:2380",  # 也复用旧地址
+    }
+    first = post({"members": BASE_MEMBERS, "replacements": [REUSE, g2]})
+    token1 = _continuation_token(first, "a111")
+    token2 = _continuation_token(first, "b222")
+
+    # 第一组已执行移除（a111 消失），第二组还没动。
+    body = post(
+        {
+            "members": REMAINING,
+            "replacements": [
+                dict(REUSE, continuation_token=token1),
+                g2,
+            ],
+        }
+    )
+    assert body["status"] == "ready"
+    assert [m["old_member_id"] for m in body["removed_members"]] == ["a111"]
+    # 第二组旧机仍在，移除步骤仍在该组计划中（排在第一组晋升之后，故非眼下可执行）。
+    remove_b = [s for s in body["steps"] if s["command"] == "etcdctl member remove b222"]
+    assert len(remove_b) == 1
+    assert remove_b[0]["executable_now"] is False
+
+    # 两组都移除后，逐组进度都保留：各自的旧成员被记为已移除。
+    body = post(
+        {
+            "members": BASE_MEMBERS[2:],  # 只剩 c333
+            "replacements": [
+                dict(REUSE, continuation_token=token1),
+                dict(g2, continuation_token=token2),
+            ],
+        }
+    )
+    assert [m["old_member_id"] for m in body["removed_members"]] == ["a111", "b222"]
+    actions = [s["action"] for s in body["steps"]]
+    assert actions.count("member_add_learner") == 2
+    # 单 learner：同一时刻只能先加一组。
+    assert body["steps"][0]["action"] == "member_add_learner"
+    assert body["steps"][1]["executable_now"] is False
+
+
+def test_backfill_new_member_id_after_new_machine_joins():
+    """新机加入后凭据 + new_member_id 补填：旧进度保留，余下只移除旧机。"""
+    token = _continuation_token(post({"members": BASE_MEMBERS, "replacements": [REUSE]}))
+    members_after_join = [
+        *REMAINING,
+        {
+            "id": "d999",
+            "peer_url": "https://etcd-1:2380",
+            "online": True,
+            "is_learner": True,
+            "caught_up": True,
+        },
+    ]
+    body = post(
+        {
+            "members": members_after_join,
+            "replacements": [
+                dict(REUSE, continuation_token=token, new_member_id="d999")
+            ],
+        }
+    )
+    assert body["status"] == "ready"
+    assert body["removed_members"][0]["old_member_id"] == "a111"
+    # 已核实移除的旧机不会重新出现在计划里；余下是晋升新机。
+    assert [s["action"] for s in body["steps"]] == ["member_promote"]
+    assert body["executable_commands"] == ["etcdctl member promote d999"]
+
+    # 晋升完成后：凭据 + new_member_id 确认完成，无需操作。
+    body = post(
+        {
+            "members": [
+                *REMAINING,
+                {
+                    "id": "d999",
+                    "peer_url": "https://etcd-1:2380",
+                    "online": True,
+                    "is_learner": False,
+                },
+            ],
+            "replacements": [
+                dict(REUSE, continuation_token=token, new_member_id="d999")
+            ],
+        }
+    )
+    assert body["status"] == "ready"
+    assert body["steps"] == []
+    assert body["removed_members"][0]["old_member_id"] == "a111"
+
+
+def test_without_token_old_id_still_absent_is_not_reported_as_removed():
+    """旧 ID 不在清单、但无凭据（且地址已查得到新机）时，不算完成移除。"""
+    # 非复用地址场景，旧成员消失但新机已加入（new_member_id 指认）：legacy 路径仍可续作。
+    goal = {
+        "old_member_id": "a111",
+        "new_name": "etcd-1-new",
+        "new_peer_url": "https://etcd-1-new:2380",
+        "new_member_id": "d999",
+    }
+    members = [
+        *REMAINING,
+        {"id": "d999", "peer_url": "https://etcd-1-new:2380", "online": True, "is_learner": False},
+    ]
+    body = post({"members": members, "replacements": [goal]})
+    assert body["status"] == "ready"
+    assert body["steps"] == []
+    # 未提供凭据：无法证明移除被放行，不冒认“已完成移除”。
+    assert body["removed_members"] == []
+
+
+def test_token_without_authorized_removal_does_not_unlock_422():
+    """凭据未确认移除已放行（例如签发于 blocked 回包）时，不能当作完成移除。"""
+    from app.continuation import issue_token
+
+    weak = issue_token(
+        "a111", "etcd-1-new", "https://etcd-1:2380", removal_authorized=False
+    )
+    detail = _expect_422(
+        {
+            "members": REMAINING,
+            "replacements": [dict(REUSE, continuation_token=weak)],
+        }
+    )
+    assert any("对不上现状" in str(d) for d in detail["detail"])
+
+
+def test_resume_waits_for_catchup():
+    """续作后新机已加入但未追平：status=waiting，晋升有卡点。"""
+    token = _continuation_token(post({"members": BASE_MEMBERS, "replacements": [REUSE]}))
+    members = [
+        *REMAINING,
+        {
+            "id": "d999",
+            "peer_url": "https://etcd-1:2380",
+            "online": True,
+            "is_learner": True,
+            "caught_up": False,
+        },
+    ]
+    body = post(
+        {
+            "members": members,
+            "replacements": [dict(REUSE, continuation_token=token, new_member_id="d999")],
+        }
+    )
+    assert body["status"] == "waiting"
+    assert body["executable_commands"] == []
+    assert any("尚未追平" in b for b in body["blockers"])
+    assert body["removed_members"][0]["old_member_id"] == "a111"
+
+
+def test_resume_blocked_when_quorum_lost():
+    """续作时多数派已受损：返回 blocked 与卡点，不给出可执行命令。"""
+    token = _continuation_token(post({"members": BASE_MEMBERS, "replacements": [REUSE]}))
+    members = [
+        {"id": "b222", "peer_url": "https://etcd-2:2380", "online": True, "is_learner": False},
+        {"id": "c333", "peer_url": "https://etcd-3:2380", "online": False, "is_learner": False},
+    ]
+    body = post(
+        {
+            "members": members,
+            "replacements": [dict(REUSE, continuation_token=token)],
+        }
+    )
+    assert body["status"] == "blocked"
+    assert body["steps"] == []
+    assert body["executable_commands"] == []
+    assert any("未达多数派" in b for b in body["blockers"])
+    assert body["removed_members"][0]["old_member_id"] == "a111"
+
+
+def test_resume_blocked_when_reused_url_held_by_unrelated_voter():
+    """续作时复用地址被无关投票成员占用：blocked 并说明地址冲突。"""
+    token = _continuation_token(post({"members": BASE_MEMBERS, "replacements": [REUSE]}))
+    members = [
+        {"id": "b222", "peer_url": "https://etcd-2:2380", "online": True, "is_learner": False},
+        {"id": "c333", "peer_url": "https://etcd-3:2380", "online": True, "is_learner": False},
+        {"id": "e555", "peer_url": "https://etcd-1:2380", "online": True, "is_learner": False},
+    ]
+    body = post(
+        {
+            "members": members,
+            "replacements": [dict(REUSE, continuation_token=token)],
+        }
+    )
+    assert body["status"] == "blocked"
+    assert any("e555" in b and "占用" in b for b in body["blockers"])
+
+
+def test_two_groups_resume_and_backfill_independently():
+    """两组都移除后：第一组新机加入并补填 new_member_id，第二组仍可续作。"""
+    g2 = {
+        "old_member_id": "b222",
+        "new_name": "etcd-2-new",
+        "new_peer_url": "https://etcd-2:2380",
+    }
+    first = post({"members": BASE_MEMBERS, "replacements": [REUSE, g2]})
+    token1 = _continuation_token(first, "a111")
+    token2 = _continuation_token(first, "b222")
+
+    members = [
+        {"id": "c333", "peer_url": "https://etcd-3:2380", "online": True, "is_learner": False},
+        {
+            "id": "d999",
+            "peer_url": "https://etcd-1:2380",
+            "online": True,
+            "is_learner": True,
+            "caught_up": True,
+        },
+    ]
+    body = post(
+        {
+            "members": members,
+            "replacements": [
+                dict(REUSE, continuation_token=token1, new_member_id="d999"),
+                dict(g2, continuation_token=token2),
+            ],
+        }
+    )
+    # 第一组已核实移除 + 新机已加入（待晋升）；第二组旧机已核实移除、新机待加入。
+    assert [m["old_member_id"] for m in body["removed_members"]] == ["a111", "b222"]
+    assert body["steps"][0]["command"] == "etcdctl member promote d999"
+    assert any(
+        s["command"]
+        == "etcdctl member add etcd-2-new --peer-urls=https://etcd-2:2380 --learner"
+        and s["executable_now"] is False
+        for s in body["steps"]
+    )
+    # 回包继续签发新凭据，可链式续作。
+    assert {t["old_member_id"] for t in body["continuation_tokens"]} == {"a111", "b222"}
+
+
+def test_chained_token_from_resume_response_still_works():
+    """续作回包里的新 token 可继续用于后续步骤（链式续作）。"""
+    token = _continuation_token(post({"members": BASE_MEMBERS, "replacements": [REUSE]}))
+    resumed = post(
+        {
+            "members": REMAINING,
+            "replacements": [dict(REUSE, continuation_token=token)],
+        }
+    )
+    new_token = _continuation_token(resumed)
+    body = post(
+        {
+            "members": REMAINING,
+            "replacements": [dict(REUSE, continuation_token=new_token)],
+        }
+    )
+    assert body["status"] == "ready"
+    assert body["removed_members"][0]["old_member_id"] == "a111"
+
+
+def test_token_of_other_group_is_rejected_for_this_group():
+    """两组各自的凭据不能串用。"""
+    g2 = {
+        "old_member_id": "b222",
+        "new_name": "etcd-2-new",
+        "new_peer_url": "https://etcd-2:2380",
+    }
+    first = post({"members": BASE_MEMBERS, "replacements": [REUSE, g2]})
+    token2 = _continuation_token(first, "b222")
+    detail = _expect_422(
+        {
+            "members": REMAINING,
+            "replacements": [dict(REUSE, continuation_token=token2)],
+        }
+    )
+    assert any("只适用于原换机目标" in str(d) for d in detail["detail"])

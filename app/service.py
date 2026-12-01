@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
+from .continuation import issue_token
 from .planner import (
     Action,
     Goal,
@@ -32,8 +33,10 @@ def build_report(
         "ok": online >= required and total > 0,
     }
 
-    warnings = _collect_warnings(members)
+    warnings = _collect_warnings(members, goals)
     plan = find_plan(members, goals)
+    removed_members = _verified_removals(members, goals)
+    continuation_tokens = _issue_continuation_tokens(goals, plan)
 
     if plan is None:
         blockers = diagnose(members, goals)
@@ -45,6 +48,8 @@ def build_report(
             "executable_commands": [],
             "blockers": blockers,
             "warnings": warnings,
+            "continuation_tokens": continuation_tokens,
+            "removed_members": removed_members,
         }
 
     steps = _render_steps(plan, members)
@@ -71,7 +76,62 @@ def build_report(
         "executable_commands": executable_commands,
         "blockers": blockers,
         "warnings": warnings,
+        "continuation_tokens": continuation_tokens,
+        "removed_members": removed_members,
     }
+
+
+def _verified_removals(
+    members: Sequence[MemberState], goals: Sequence[Goal]
+) -> list[dict]:
+    """列出“先前已放行移除、且现在不在成员清单里”的旧成员。
+
+    只有凭据确认过移除已放行的目标才算完成移除；仅凭旧 ID 不在清单里
+    （可能是填错 ID）不在此列。
+    """
+    present_ids = {m.id for m in members}
+    return [
+        {
+            "old_member_id": g.old_member_id,
+            "new_name": g.new_name,
+            "new_peer_url": g.new_peer_url,
+        }
+        for g in goals
+        if g.removal_authorized and g.old_member_id not in present_ids
+    ]
+
+
+def _issue_continuation_tokens(
+    goals: Sequence[Goal], plan: Sequence[Op] | None
+) -> list[dict]:
+    """为每组目标签发续作凭据。
+
+    removal_authorized 表示该组的“移除旧成员”步骤已被本服务放行（此前凭据已
+    授权，或本次计划里包含它）。凭据只绑定原目标，服务重启后仍可验证。
+    """
+    tokens: list[dict] = []
+    for g in goals:
+        authorized = g.removal_authorized or any(
+            op.action is Action.REMOVE
+            and op.member_id == g.old_member_id
+            and op.goal.new_peer_url == g.new_peer_url
+            and op.goal.new_name == g.new_name
+            for op in (plan or [])
+        )
+        tokens.append(
+            {
+                "old_member_id": g.old_member_id,
+                "new_name": g.new_name,
+                "new_peer_url": g.new_peer_url,
+                "token": issue_token(
+                    g.old_member_id,
+                    g.new_name,
+                    g.new_peer_url,
+                    removal_authorized=authorized,
+                ),
+            }
+        )
+    return tokens
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +139,9 @@ def build_report(
 # ---------------------------------------------------------------------------
 
 
-def _collect_warnings(members: Sequence[MemberState]) -> list[str]:
+def _collect_warnings(
+    members: Sequence[MemberState], goals: Sequence[Goal]
+) -> list[str]:
     warnings: list[str] = []
     for m in members:
         if not m.online:
@@ -91,6 +153,13 @@ def _collect_warnings(members: Sequence[MemberState]) -> list[str]:
             f"{len(learners)} 个 learner（{', '.join(m.id for m in learners)}），"
             "超出 etcd 同一时刻最多一个 learner 的限制，请核对现状"
         )
+    present_ids = {m.id for m in members}
+    for g in goals:
+        if g.removal_authorized and g.old_member_id not in present_ids:
+            warnings.append(
+                f"已凭续作凭据确认旧成员 {g.old_member_id} 完成移除（目标 {g.new_name}）；"
+                "凭据只对原换机目标有效，请勿改用其他目标重复使用"
+            )
     return warnings
 
 

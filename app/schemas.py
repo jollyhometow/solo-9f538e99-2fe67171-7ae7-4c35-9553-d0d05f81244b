@@ -30,7 +30,16 @@ class Replacement(BaseModel):
         default=None,
         description=(
             "新机已加入集群时的成员 ID（可选）。旧成员仍在、且新 peer URL 已被一个"
-            "投票成员占用时，用于显式指认该成员就是新机，消除歧义"
+            "投票成员占用时，用于显式指认该成员就是新机，消除歧义；新机加入后可补填"
+        ),
+    )
+    continuation_token: Optional[str] = Field(
+        default=None,
+        description=(
+            "续作凭据（可选）：上一次预检回包 continuation_tokens 中、属于本目标的 token。"
+            "复用旧机 peer URL 时，旧成员已按预检移除、新机尚未加入的中间状态，"
+            "必须凭它与最新成员清单重排。凭据只对原换机目标（旧成员 ID、新机名、"
+            "新 peer URL 都一致）有效"
         ),
     )
 
@@ -60,6 +69,25 @@ class Step(BaseModel):
     blockers: list[str] = Field(default_factory=list, description="该步骤的卡点说明")
 
 
+class ContinuationToken(BaseModel):
+    """一组换机目标的续作凭据；服务重启后仍可验证。"""
+
+    old_member_id: str = Field(description="凭据绑定的旧成员 ID")
+    new_name: str = Field(description="凭据绑定的新机名")
+    new_peer_url: str = Field(description="凭据绑定的新机 peer URL")
+    token: str = Field(
+        description="重排时放入该组替换目标的 continuation_token；只适用于原换机目标"
+    )
+
+
+class RemovedMember(BaseModel):
+    """经续作凭据确认、已完成移除的旧成员。"""
+
+    old_member_id: str
+    new_name: str
+    new_peer_url: str
+
+
 class PrecheckResponse(BaseModel):
     status: Literal["ready", "waiting", "blocked"] = Field(
         description="ready=有当前可执行步骤；waiting=有计划但需等追平；blocked=找不到安全顺序"
@@ -70,3 +98,15 @@ class PrecheckResponse(BaseModel):
     executable_commands: list[str] = Field(description="眼下可执行的 etcdctl 命令")
     blockers: list[str] = Field(description="卡点说明（等待追平 / 无法安全推进的原因）")
     warnings: list[str] = Field(description="需要留意但不阻塞的情况")
+    continuation_tokens: list[ContinuationToken] = Field(
+        default_factory=list,
+        description=(
+            "各组目标的续作凭据。执行了部分操作（尤其复用旧地址、旧机已移除而新机"
+            "未加入）后，带上对应 token 与最新成员清单重新提交即可续作；"
+            "凭据只对原换机目标有效，服务重启后仍可验证"
+        ),
+    )
+    removed_members: list[RemovedMember] = Field(
+        default_factory=list,
+        description="经凭据确认、先前已放行移除且现在不在成员清单里的旧成员（已完成移除）",
+    )
